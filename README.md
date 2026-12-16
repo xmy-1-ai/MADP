@@ -1,105 +1,97 @@
 # MADP: Multi-Head Adversarial Debiasing for Position-Aware CTR Prediction
 
-本项目是论文 **MADP: Multi-Head Adversarial Debiasing for Position-Aware CTR Prediction** 的配套研究代码。MADP 将点击历史按展示位置分组，学习各位置的兴趣，通过共享预测网络输出 20 个位置的 CTR，并使用梯度反转进行位置对抗训练。
+MADP estimates a click probability for each of K possible display slots. The
+TensorFlow implementation in `madp/paper.py` follows the predictor in Sections
+4.1–4.3. `madp/adversarial.py` implements the alternating updates in Algorithm 1.
+The default experiment is `configs/madp_transformer.json` with K = 10.
 
-## 项目结构
+## Quick start
 
-```text
-madp-paper/
-├── README.md
-├── configs/                 # 9 个实验配置及默认配置
-├── madp/
-│   ├── config.py
-│   ├── layers.py           # masked pooling、DIN、Transformer、GRL
-│   ├── models.py           # 9 个结构与统一输出接口
-│   ├── losses.py           # 观测位置监督和对抗损失
-│   ├── data.py             # NPZ 校验与 batch
-│   ├── prepare.py          # JSONL 转换
-│   ├── synthetic.py        # 合成样本，仅供运行验证
-│   ├── train.py
-│   ├── evaluate.py
-│   └── metrics.py
-├── scripts/run_all.py       # 全部实验与结果汇总
-├── scripts/package.py       # 生成独立提交压缩包
-└── tests/                  # 结构、梯度、数据和指标测试
-```
-代码使用 TensorFlow/Keras，独立运行。论文主模型为 `madp_transformer`，同时提供 DIN 版本、消融实验和 PAL/DPIN 对比结构。
-
-本仓库按下列实验定义实现结构：
-
-## 实验结构
-
-所有实验使用同一份样本、候选特征、历史事件、数据划分和训练协议。默认位置数为 20。
-
-| 配置名 | 对应实验 | 历史处理 | CTR 输出 | 位置对抗 |
-| --- | --- | --- | --- | --- |
-| `sequence_flat` | 序列直接加入模型，不区分位置 | 全局时间顺序的 embedding 直接展平 | 1 | 无 |
-| `position_pool` | 按位置提取历史兴趣，单预测值 | 每位置 masked mean，保留组顺序拼接 | 1 | 无 |
-| `transformer_single` | Transformer 理解每组点击历史，单预测值 | 共享组内 Transformer，组兴趣拼接 | 1 | 无 |
-| `transformer_multi` | Transformer 保留各位置兴趣，共享 MLP | 共享组内 Transformer | 20 | 无 |
-| **`madp_transformer`** | **Transformer + 位置对抗 + 20 位置预测** | **共享组内 Transformer** | **20** | **GRL** |
-| `din_single` | DIN 理解每组点击历史，单预测值 | 每组分别进行目标相关的 DIN attention | 1 | 无 |
-| `madp_din` | DIN + 位置对抗 + 20 位置预测 | 每组分别进行 DIN attention | 20 | GRL |
-| `pal` | PAL 分解替换多位置预测与位置对抗 | 组内 Transformer + 单个 relevance 网络 | 1 个观测 CTR；另提供 relevance | 无 |
-| `dpin` | DPIN | context-aware 组内池化，再跨位置 Transformer | 20 | 无 |
-
-这里“20 个头”指同一个 MLP 在 20 个位置表示上共享参数，各自输出一个 CTR；并不是 20 套独立 MLP。多输出模型的第 `k` 列表示候选放在位置 `k` 时的预测。每个曝光样本只用实际展示位置对应的预测计算点击损失。
-
-## 安装与快速运行
-
-建议 Python 3.12。以下命令在本项目根目录运行。
+Use Python 3.12 from the repository root. The commands below generate small
+synthetic splits, train a model and evaluate its best validation checkpoint.
+The synthetic data exercise the pipeline only. The production dataset,
+production checkpoints and online experiment logs are external to this repository.
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pip install --no-deps -e .
+python -m pytest -q
 
-# 生成三个独立的合成数据划分，仅验证程序，不代表论文实验。
 python -m madp.synthetic --config configs/default.json --output data/demo \
   --train-size 256 --val-size 128 --test-size 128
-
 python -m madp.train --config configs/madp_transformer.json \
-  --train data/demo/train.npz --valid data/demo/valid.npz \
-  --output runs/madp_transformer --epochs 1
-
-python -m madp.evaluate --run runs/madp_transformer \
-  --data data/demo/test.npz --output reports/madp_transformer
-
-python -m pytest -q
+  --train data/demo/train.npz --valid data/demo/valid.npz --output runs/madp
+python -m madp.evaluate --run runs/madp --data data/demo/test.npz \
+  --output reports/madp
 ```
 
-一次运行全部 9 个对比实验：
+Use a fresh directory for each training run. The trainer records split hashes,
+runtime versions and seed in `environment.json`, saves the resolved `config.json`
+and writes per-epoch losses, adversarial weight and validation metrics to
+`history.json`. It selects `best.weights.h5` by minimum validation log loss.
+The checkpoint contains only predictor weights. For a one-epoch smoke run,
+the default schedule stays in warm-up. Use the full schedule to test reversal.
 
-```bash
-python scripts/run_all.py --config configs/default.json \
-  --train data/demo/train.npz --valid data/demo/valid.npz \
-  --test data/demo/test.npz --output runs/all --epochs 1
-```
+## Model
 
-脚本生成各模型的验证选优 checkpoint、测试指标和汇总表。真实实验应替换为预先固定的 train/valid/test，使用完整训练轮数，并使用多个随机种子分别运行；不应根据测试集选择模型或调参。
+* **A — Statistical encoder.** Only precomputed `x_stat` enters G. A training-only
+  classifier D with hidden widths 128 and 64 predicts the logged slot from
+  G's output. The gradient reversal layer sits on this branch. Candidate ID,
+  text, historical clicks and slot embeddings bypass it.
+* **B — Positional preference.** Add each display-slot embedding to the item
+  embeddings in its group. A shared Transformer processes each group separately.
+  Masked pooling yields a candidate-independent interest vector. A separate
+  candidate query attends to the group's event keys and values. Empty groups
+  use a trainable population vector for that slot and zero target interest.
+* **C — Private predictors.** Each slot owns an MLP with two hidden layers
+  and a scalar output. Its inputs are the statistical encoding, both interest
+  vectors, candidate embedding, text embedding and slot embedding. Equation (7)
+  selects only the observed logit for each row. Heads absent from a minibatch
+  are excluded from that optimizer step, including momentum and L2 updates.
 
-## 数据接口
+Each minibatch first updates D twice on detached encodings using one-hot slot
+cross-entropy. An independent optimizer then updates G, the preference network
+and the active heads using observed click BCE, the recomputed adversarial term
+and L2. The positive adversarial coefficient and unit reversal give G a
+negative slot-loss gradient. D is fixed during this second step.
 
-一个样本是一条曝光记录，点击为 `label=1`，未点击为 `label=0`。历史只包含当前请求发生之前的点击。物品 ID `0` 专用于 padding；合法物品 ID 为 `1..vocab_size-1`。代码和生成报告中的位置均为 **0..19**，对应实际第 **1..20** 位。不要隐式对原始 rank 取模；如果原始数据采用其他位置定义，应在数据准备时明确转换。
+| Setting                                        | Default               |
+| ---------------------------------------------- | --------------------- |
+| Predictor / discriminator Adam learning rate   | 0.001 / 0.002         |
+| Warm-up / linear ramp / remaining joint epochs | 1 / 2 / 2             |
+| Adversarial weights by epoch                   | 0, 0.1, 0.2, 0.2, 0.2 |
+| L2 coefficient                                 | 0.0001                |
+| Private head hidden widths                     | 64, 32                |
 
-NPZ 不包含 Python 对象，只使用下列数值数组：
+## Input contract
 
-| 字段 | 形状 | 类型与含义 |
-| --- | --- | --- |
-| `candidate_id` | `[N]` | 整数，当前候选 ID |
-| `context` | `[N, context_dim]` | 浮点数，请求前已知的用户/场景特征；不含当前展示位置或点击标签 |
-| `history_ids` | `[N, 20, history_length]` | 整数，按历史展示位置分组，每组从旧到新，左对齐，尾部补 0 |
-| `raw_history_ids` | `[N, 20 * history_length]` | 同一批保留的历史点击，按全局时间从旧到新，尾部补 0；不编码历史展示位置 |
-| `position` | `[N]` | 整数，实际曝光位置，0..19 |
-| `label` | `[N]` | 浮点数，0.0 或 1.0 |
+Each row describes one impression. Build histories and statistics strictly
+before its timestamp. Fit transformations on training data and freeze them for
+later chronological validation and test splits. Keep each slot's most recent
+L events, ordered oldest to newest. Positions are zero-based, never wrapped.
+Padding ID 0 is reserved. Real item IDs are in `[1, vocab_size)`.
 
-`raw_history_ids` 不能简单按位置展平 `history_ids` 得到，否则无位置基线会通过固定分段偷看历史位置。程序校验两种历史包含相同的事件多重集；时间顺序和“请求前历史”的真实性由上游数据构建保证。
+| NPZ field         | Shape         | Contents                                                     |
+| ----------------- | ------------- | ------------------------------------------------------------ |
+| `candidate_id`    | [N]           | Integer target item ID                                       |
+| `x_stat`          | [N, stat_dim] | Floating-point historical count/rate features, e.g. item CTR and user-category click rates |
+| `text_embedding`  | [N, text_dim] | Floating-point target text vector supplied by the feature pipeline |
+| `history_ids`     | [N, K, L]     | Integer clicked items grouped by historical slot, padded on the right |
+| `raw_history_ids` | [N, K × L]    | The same retained events in global chronological order for the flat baseline |
+| `position`        | [N]           | Integer observed slot in [0, K)                              |
+| `label`           | [N]           | Floating-point click indicator, 0 or 1                       |
 
-也可以先准备 JSONL，每行如下（`history` 已按全局时间从旧到新排列）：
+Use only policy-dependent historical statistics for `x_stat`. Keep current
+position, click outcome, target identity and text out of this field. The loader
+checks shapes, finite values, IDs, padding and matching event multisets.
+Temporal ordering and feature provenance must be enforced upstream.
+
+The JSONL converter accepts one object per line with history in global time
+order. It creates both history arrays. This example uses the default dimensions.
 
 ```json
-{"candidate_id": 3, "context": [0.2, 0.1, 0.0, 0.3, 0.0, 0.0, 0.1, 0.0], "position": 0, "label": 1.0, "history": [{"item_id": 8, "position": 2}, {"item_id": 5, "position": 0}]}
+{"candidate_id":3,"x_stat":[0.2,0.1,0.0,0.3,0.0,0.0,0.1,0.0],"text_embedding":[0.1,0.2,0.3,0.1,0.0,0.3,0.2,0.1,0.0,0.1,0.2,0.3,0.1,0.2,0.0,0.1],"position":0,"label":1,"history":[{"item_id":8,"position":2},{"item_id":5,"position":0}]}
 ```
 
 ```bash
@@ -107,25 +99,72 @@ python -m madp.prepare --config configs/default.json \
   --input data/train.jsonl --output data/train.npz
 ```
 
-转换器对每个历史位置保留最近 `history_length` 次点击，分别构建分组序列和原时间顺序序列。词表、上下文归一化等只在训练数据上拟合，再应用到验证与测试集；数据划分建议遵循实际曝光时间。
+## Scoring and evaluation
 
-## 训练目标与推断
+The predictor accepts four fields at inference. It returns a [batch, K] matrix
+of probabilities without using the current placement or click label.
 
-- 单输出模型：直接对单个 CTR 计算 BCE。
-- 多输出模型：对 `logits[i, position[i]]` 计算 BCE，其他 19 个位置没有该样本的点击标签，不扩展伪标签。
-- MADP：`loss = observed_BCE + adversarial_weight * position_CE`。位置判别器预测**当前曝光位置**；共享表示经 GRL 回传反向梯度。显式位置 embedding 仅在 CTR 预测头中使用，不进入判别器。具体表征连接与梯度公式见 [architecture.md](docs/architecture.md)。
-- PAL：`p_click = p_examination(position) * p_relevance(features, history)`，对乘积计算观测 BCE；`relevance` 是排序分数，`ctr` 是观测位置点击概率，二者不能混用。这里不固定首位置 examination 为 1，也不强加单调约束。
-- DPIN：位置塔只读取请求 context、历史、位置 embedding；候选物品通过独立 base tower 接入共享组合网络。
+```python
+from pathlib import Path
+from madp.config import Config
+from madp.data import iter_batches, load_npz
+from madp.models import build_model
 
-多输出模型推断保留 `[batch, 20]`，不会默认固定为首位置或平均为一个分数。指定位置的打分可显式调用 `observed_ctr(outputs, position, num_positions=20)`。GRL 分支是训练辅助目标，不代表通过观测数据即可保证因果意义上的无偏 CTR。
+run = Path("runs/madp")
+config = Config.load(run / "config.json")
+batch = next(iter_batches(load_npz("data/demo/test.npz", config), 32))
+inputs = {k: batch[k] for k in ("candidate_id", "x_stat", "text_embedding", "history_ids")}
+model = build_model(config)
+model(inputs)
+model.load_weights(run / "best.weights.h5")
+slot_probabilities = model(inputs, training=False)["ctr"]
+```
 
-## “位置 / 样本量”结果表
+Evaluation selects the probability of each observed slot. See `metrics.json`,
+`positions.csv` and `report.md` for AUC, log loss, mean predicted and observed
+CTR, ECE (15 equal-width bins), and PCOC (sum of probabilities divided by
+clicks). PAUC is the impression-weighted mean of defined within-slot AUCs.
+The report includes coverage and marks undefined metrics as NA. An
+interventional interpretation requires consistency, conditional exchangeability
+and overlap for the complete adjustment set.
 
-每次评估输出总体和全部 20 个位置的样本数、点击数、真实 CTR、AUC、LogLoss。空位置与单标签位置的 AUC 写为 `NA`，不填写虚构分数。加权位置 AUC 只统计 AUC 可定义的位置，并同时报告样本覆盖率。
+## Frozen-representation probe
 
-`scripts/run_all.py` 进一步输出以“位置 / 样本量”为前两列、9 个模型 AUC 为后续列的对比表，另附总体指标。示意如下，具体数值由真实运行生成：
+Fit a fresh 512–256–128–K decoder on frozen statistical encodings. Provide
+dedicated probe training and evaluation splits for real experiments. The
+example reuses the demo validation split for a pipeline check.
 
-| 位置 | 样本量 | sequence_flat | position_pool | transformer_single | transformer_multi | madp_transformer | din_single | madp_din | pal | dpin |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0–19 | 从测试集统计 | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC | 各位置 AUC |
+```bash
+python -m madp.probe --run runs/madp --fit data/demo/valid.npz \
+  --test data/demo/test.npz --epochs 5 --output reports/probe.json
+```
 
+The JSON report includes the evaluation slot histogram, majority baseline,
+accuracy, cross-entropy, entropy, empirical entropy minus cross-entropy in
+nats, and mean minimum predicted slot probability. A small estimated lower
+bound cannot establish slot independence.
+
+## Comparisons
+
+```bash
+python scripts/run_all.py --config configs/default.json \
+  --train data/demo/train.npz --valid data/demo/valid.npz \
+  --test data/demo/test.npz --output runs/comparison
+```
+
+| Variant              | Prediction                                                   |
+| -------------------- | ------------------------------------------------------------ |
+| `madp_transformer`   | Full MADP                                                    |
+| `transformer_multi`  | Same private heads and preference module, with the adversarial branch disabled |
+| `madp_din`           | MADP with pooled histories and DIN target attention          |
+| `sequence_flat`      | One output from chronological history                        |
+| `position_pool`      | One output from pooled slot histories                        |
+| `transformer_single` | One output from Transformer group summaries                  |
+| `din_single`         | One output from DIN group summaries                          |
+| `pal`                | Product of relevance and observed-slot examination probability |
+| `dpin`               | Context-aware pooling followed by cross-slot attention       |
+
+The comparison runner uses identical splits and a common seed for these
+configurations. It exports `overall.csv`, `position_auc.csv`, `comparison.json`
+and `comparison.md`. For repeated trials vary `seed` in the base configuration
+and use separate output directories. Keep the test split out of model selection.
