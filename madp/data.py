@@ -1,13 +1,8 @@
-"""Strict, pickle-free input validation and NumPy mini-batches.
-
-IDs are 1-based (zero is padding); positions are 0-based. Histories contain
-only events preceding the request and are left-aligned, oldest to newest.
-"""
 from pathlib import Path
 import numpy as np
 
 
-FIELDS = ("candidate_id", "context", "history_ids", "raw_history_ids", "position", "label")
+FIELDS = ("candidate_id", "x_stat", "text_embedding", "history_ids", "raw_history_ids", "position", "label")
 
 
 def validate_arrays(arrays, config):
@@ -22,7 +17,7 @@ def validate_arrays(arrays, config):
     if n == 0:
         raise ValueError("Dataset must contain at least one example")
     shapes = {
-        "candidate_id": (n,), "context": (n, config.context_dim),
+        "candidate_id": (n,), "x_stat": (n, config.stat_dim), "text_embedding": (n, config.text_dim),
         "history_ids": (n, config.num_positions, config.history_length),
         "raw_history_ids": (n, config.raw_history_length),
         "position": (n,), "label": (n,),
@@ -54,8 +49,9 @@ def validate_arrays(arrays, config):
         raise ValueError("raw_history_ids and history_ids must contain the same retained event multiset for each example")
     result = {name: value.astype(np.int32 if name in ("candidate_id", "history_ids", "raw_history_ids", "position") else np.float32)
               for name, value in values.items()}
-    if not np.isfinite(result["context"]).all():
-        raise ValueError("context overflows float32")
+    for name in ("x_stat", "text_embedding"):
+        if not np.isfinite(result[name]).all():
+            raise ValueError(f"{name} overflows float32")
     return result
 
 
