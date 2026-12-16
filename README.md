@@ -1,5 +1,6 @@
 # MADP: Multi-Head Adversarial Debiasing for Position-Aware CTR Prediction
 
+## Model
 MADP estimates a click probability for each of K possible display slots. The
 TensorFlow implementation in `madp/paper.py` follows the predictor in Sections
 4.1–4.3. `madp/adversarial.py` implements the alternating updates in Algorithm 1.
@@ -9,36 +10,6 @@ The default experiment is `configs/madp_transformer.json` with K = 10.
 
 The slot discriminator is used only during training. At inference, each private
 head predicts the CTR for its slot. [Editable diagram](fig/model.drawio)
-
-## Quick start
-
-Use Python 3.12 from the repository root. The commands below generate small
-synthetic splits, train a model and evaluate its best validation checkpoint.
-The synthetic data exercise the pipeline only. The production dataset,
-production checkpoints and online experiment logs are external to this repository.
-
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m pytest -q
-
-python -m madp.synthetic --config configs/default.json --output data/demo \
-  --train-size 256 --val-size 128 --test-size 128
-python -m madp.train --config configs/madp_transformer.json \
-  --train data/demo/train.npz --valid data/demo/valid.npz --output runs/madp
-python -m madp.evaluate --run runs/madp --data data/demo/test.npz \
-  --output reports/madp
-```
-
-Use a fresh directory for each training run. The trainer records split hashes,
-runtime versions and seed in `environment.json`, saves the resolved `config.json`
-and writes per-epoch losses, adversarial weight and validation metrics to
-`history.json`. It selects `best.weights.h5` by minimum validation log loss.
-The checkpoint contains only predictor weights. For a one-epoch smoke run,
-the default schedule stays in warm-up. Use the full schedule to test reversal.
-
-## Model
 
 * **A — Statistical encoder.** Only precomputed `x_stat` enters G. A training-only
   classifier D with hidden widths 128 and 64 predicts the logged slot from
@@ -68,6 +39,34 @@ negative slot-loss gradient. D is fixed during this second step.
 | Adversarial weights by epoch | 0, 0.1, 0.2, 0.2, 0.2 |
 | L2 coefficient | 0.0001 |
 | Private head hidden widths | 64, 32 |
+
+## Quick start
+
+Use Python 3.12 from the repository root. The commands below generate small
+synthetic splits, train a model and evaluate its best validation checkpoint.
+The synthetic data exercise the pipeline only. The production dataset,
+production checkpoints and online experiment logs are external to this repository.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pytest -q
+
+python -m madp.synthetic --config configs/default.json --output data/demo \
+  --train-size 256 --val-size 128 --test-size 128
+python -m madp.train --config configs/madp_transformer.json \
+  --train data/demo/train.npz --valid data/demo/valid.npz --output runs/madp
+python -m madp.evaluate --run runs/madp --data data/demo/test.npz \
+  --output reports/madp
+```
+
+Use a fresh directory for each training run. The trainer records split hashes,
+runtime versions and seed in `environment.json`, saves the resolved `config.json`
+and writes per-epoch losses, adversarial weight and validation metrics to
+`history.json`. It selects `best.weights.h5` by minimum validation log loss.
+The checkpoint contains only predictor weights. For a one-epoch smoke run,
+the default schedule stays in warm-up. Use the full schedule to test reversal.
 
 ## Input contract
 
