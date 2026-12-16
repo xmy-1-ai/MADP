@@ -1,4 +1,3 @@
-"""Run all nine variants on identical splits and aggregate their AUC tables."""
 import argparse
 import csv
 from dataclasses import replace
@@ -41,8 +40,8 @@ def aggregate(reports, output):
     lines.extend(["| Position | Sample count | " + " | ".join(names) + " |", "| " + " | ".join(["---:"] * len(fields)) + " |"])
     for row in rows:
         lines.append("| " + str(row["position"]) + " | " + str(row["sample_count"]) + " | " + " | ".join(format_metric(row[name]) for name in names) + " |")
-    lines.extend(["", "## Overall metrics", "", "| Variant | Count | AUC | Logloss | CTR | Position AUC | Position AUC coverage |",
-                  "|---|---:|---:|---:|---:|---:|---:|"])
+    lines.extend(["", "## Overall metrics", "", "| Variant | Count | AUC | Logloss | CTR | ECE | PCOC | Position AUC | Position AUC coverage |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
     summary = []
     for name, report in reports.items():
         summary.append({"variant": name, **report["overall"],
@@ -50,7 +49,7 @@ def aggregate(reports, output):
                         "position_auc_sample_coverage": report["position_auc_sample_coverage"]})
         lines.append("| " + name + " | " + " | ".join(format_metric(value) for value in (
             report["overall"]["count"], report["overall"]["auc"], report["overall"]["logloss"], report["overall"]["ctr"],
-            report["sample_weighted_position_auc"], report["position_auc_sample_coverage"])) + " |")
+            report["overall"]["ece"], report["overall"]["pcoc"], report["sample_weighted_position_auc"], report["position_auc_sample_coverage"])) + " |")
     (output / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     with (output / "overall.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(summary[0]))
