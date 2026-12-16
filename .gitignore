@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.weights.h5
+*.npz
+data/
+runs/
+reports/
+dist/
