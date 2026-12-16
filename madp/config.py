@@ -1,103 +1,132 @@
-from dataclasses import asdict, dataclass, fields
+import argparse
+from dataclasses import replace
+import hashlib
 import json
-import math
+import os
 from pathlib import Path
+import platform
+import sys
+import numpy as np
+from .config import Config, VARIANTS
+from .data import iter_batches, load_npz
+from .metrics import binary_metrics
 
 
-VARIANTS = (
-    "sequence_flat", "position_pool", "transformer_single", "transformer_multi",
-    "madp_transformer", "din_single", "madp_din", "pal", "dpin",
-)
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-@dataclass(frozen=True)
-class Config:
-    variant: str = "madp_transformer"
-    vocab_size: int = 1001
-    stat_dim: int = 8
-    text_dim: int = 16
-    discriminator_steps: int = 2
-    discriminator_lr: float = 0.002
-    warmup_epochs: int = 1
-    ramp_epochs: int = 2
-    l2: float = 0.0001
-    num_positions: int = 10
-    history_length: int = 20
-    embedding_dim: int = 16
-    model_dim: int = 32
-    num_heads: int = 4
-    num_layers: int = 1
-    ffn_dim: int = 64
-    mlp_dims: tuple = (64, 32)
-    dropout: float = 0.1
-    adversarial_weight: float = 0.2
-    grl_strength: float = 1.0
-    learning_rate: float = 0.001
-    batch_size: int = 64
-    epochs: int = 5
-    seed: int = 42
+def configure_tensorflow(seed):
+    # Small default pools also make the CPU smoke run practical in constrained
+    # environments. Explicit user environment settings take precedence.
+    os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+    os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+    import tensorflow as tf
+    tf.keras.utils.set_random_seed(seed)
+    tf.config.experimental.enable_op_determinism()
+    return tf
 
-    def __post_init__(self):
-        if self.variant not in VARIANTS:
-            raise ValueError(f"variant must be one of {VARIANTS}")
-        for name in ("vocab_size", "stat_dim", "text_dim", "discriminator_steps", "num_positions", "history_length",
-                     "embedding_dim", "model_dim", "num_heads", "num_layers",
-                     "ffn_dim", "batch_size", "epochs"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
-        if self.vocab_size < 2 or self.num_positions < 2:
-            raise ValueError("vocab_size and num_positions must be at least 2")
-        if self.vocab_size > 2**31 or self.num_positions > 2**31 - 1:
-            raise ValueError("item and position IDs must fit in int32")
-        if self.model_dim % self.num_heads:
-            raise ValueError("model_dim must be divisible by num_heads")
-        object.__setattr__(self, "mlp_dims", tuple(self.mlp_dims))
-        if not self.mlp_dims or any(isinstance(x, bool) or not isinstance(x, int) or x <= 0
-                                    for x in self.mlp_dims):
-            raise ValueError("mlp_dims must contain positive integers")
-        if not math.isfinite(self.dropout) or not 0 <= self.dropout < 1:
-            raise ValueError("dropout must be finite and in [0, 1)")
-        for name in ("adversarial_weight", "grl_strength", "learning_rate", "discriminator_lr", "l2"):
-            value = getattr(self, name)
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be finite and nonnegative")
-        for count in (self.warmup_epochs, self.ramp_epochs):
-            if type(count) is not int or count < 0:
-                raise ValueError("warmup_epochs and ramp_epochs must be nonnegative integers")
-        if self.uses_adversary:
-            if self.discriminator_lr <= self.learning_rate:
-                raise ValueError("discriminator_lr must exceed learning_rate")
-            if self.grl_strength != 1:
-                raise ValueError("Use adversarial_weight alone with unit GRL for MADP")
-        if self.learning_rate == 0:
-            raise ValueError("learning_rate must be positive")
-        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:
-            raise ValueError("seed must be an integer in [0, 2**32 - 1]")
 
-    @property
-    def uses_adversary(self):
-        return self.variant in {"madp_transformer", "madp_din"}
+def predict(model, arrays, config):
+    from .losses import observed_ctr
+    predictions = []
+    for batch in iter_batches(arrays, config.batch_size):
+        output = model(batch, training=False)
+        probability = observed_ctr(output, batch["position"], num_positions=config.num_positions)
+        predictions.append(np.asarray(probability).reshape(-1))
+    return np.concatenate(predictions)
 
-    @property
-    def uses_private_heads(self):
-        return self.uses_adversary or self.variant == "transformer_multi"
 
-    @property
-    def raw_history_length(self):
-        return self.num_positions * self.history_length
+def train(config, train_path, valid_path, output):
+    train_path, valid_path, output = Path(train_path), Path(valid_path), Path(output)
+    if train_path.resolve() == valid_path.resolve() or os.path.samefile(train_path, valid_path):
+        raise ValueError("Training and validation must be different files/splits")
+    if output.exists() and any(output.iterdir()):
+        raise ValueError(f"Output directory is not empty: {output}; choose a new run directory")
+    train_data, valid_data = load_npz(train_path, config), load_npz(valid_path, config)
+    train_hash, valid_hash = file_sha256(train_path), file_sha256(valid_path)
+    if train_hash == valid_hash:
+        raise ValueError("Training and validation archives are identical; provide independent splits")
+    tf = configure_tensorflow(config.seed)
+    from .models import build_model
+    from .losses import compute_losses
+    model = build_model(config)
+    # Build every variable before the first optimizer/checkpoint operation.
+    model(next(iter_batches(train_data, config.batch_size)), training=False)
+    optimizer = tf.keras.optimizers.Adam(learning_rate=config.learning_rate)
+    trainer = None
+    if config.uses_private_heads:
+        from .adversarial import AlternatingTrainer
+        trainer = AlternatingTrainer(model, optimizer)
+    output.mkdir(parents=True, exist_ok=True)
+    config.save(output / "config.json")
+    provenance = {
+        "python": platform.python_version(), "tensorflow": tf.__version__, "numpy": np.__version__,
+        "platform": platform.platform(), "seed": config.seed, "deterministic_ops": True,
+        "selection_metric": "validation_logloss", "command": sys.argv,
+        "train": {"path": str(train_path.resolve()), "sha256": train_hash, "count": len(train_data["label"]),
+                  "synthetic": (train_path.parent / "SYNTHETIC_DATA.json").exists()},
+        "validation": {"path": str(valid_path.resolve()), "sha256": valid_hash, "count": len(valid_data["label"]),
+                       "synthetic": (valid_path.parent / "SYNTHETIC_DATA.json").exists()},
+    }
+    (output / "environment.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    history, best = [], float("inf")
+    for epoch in range(config.epochs):
+        totals, seen = {}, 0
+        for batch in iter_batches(train_data, config.batch_size, shuffle=True, seed=config.seed + epoch):
+            if trainer is not None:
+                losses = trainer.step(batch, epoch + 1)
+            else:
+                with tf.GradientTape() as tape:
+                    outputs = model(batch, training=True)
+                    losses = compute_losses(outputs, batch, config)
+                    loss = losses["loss"]
+                    tf.debugging.assert_all_finite(loss, "Training loss is not finite")
+                gradients = tape.gradient(loss, model.trainable_variables)
+                pairs = [(gradient, variable) for gradient, variable in zip(gradients, model.trainable_variables) if gradient is not None]
+                if not pairs:
+                    raise RuntimeError("No trainable gradients were produced")
+                for gradient, _ in pairs:
+                    values = gradient.values if isinstance(gradient, tf.IndexedSlices) else gradient
+                    tf.debugging.assert_all_finite(values, "Training gradient is not finite")
+                optimizer.apply_gradients(pairs)
+            size = len(batch["label"])
+            seen += size
+            for name, value in losses.items():
+                totals[name] = totals.get(name, 0.0) + float(value) * size
+        validation = binary_metrics(valid_data["label"], predict(model, valid_data, config))
+        improved = validation["logloss"] < best
+        if improved:
+            best = validation["logloss"]
+            model.save_weights(output / "best.weights.h5")
+        record = {"epoch": epoch + 1, "train": {name: value / seen for name, value in totals.items()},
+                  "validation": validation, "best_checkpoint": improved}
+        history.append(record)
+        (output / "history.json").write_text(json.dumps(history, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"epoch={epoch + 1}/{config.epochs} train_loss={record['train']['loss']:.6f} "
+              f"validation_logloss={validation['logloss']:.6f} validation_auc={validation['auc']} best={improved}", flush=True)
+    return history
 
-    def to_dict(self):
-        return asdict(self)
 
-    def save(self, path):
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="configs/default.json")
+    parser.add_argument("--train", required=True)
+    parser.add_argument("--valid", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--variant", choices=VARIANTS)
+    parser.add_argument("--epochs", type=int)
+    args = parser.parse_args()
+    config = Config.load(args.config)
+    overrides = {name: getattr(args, name) for name in ("variant", "epochs") if getattr(args, name) is not None}
+    config = replace(config, **overrides)
+    train(config, args.train, args.valid, args.output)
 
-    @classmethod
-    def load(cls, path):
-        values = json.loads(Path(path).read_text(encoding="utf-8"))
-        unknown = set(values) - {f.name for f in fields(cls)}
-        if unknown:
-            raise ValueError(f"Unknown configuration fields: {sorted(unknown)}")
-        return cls(**values)
+
+if __name__ == "__main__":
+    main()
 
