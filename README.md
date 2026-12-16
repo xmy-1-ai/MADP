@@ -5,6 +5,11 @@ TensorFlow implementation in `madp/paper.py` follows the predictor in Sections
 4.1–4.3. `madp/adversarial.py` implements the alternating updates in Algorithm 1.
 The default experiment is `configs/madp_transformer.json` with K = 10.
 
+![MADP architecture with a statistics-only adversarial branch, slot-conditioned interests, and private CTR heads](fig/model.png)
+
+The slot discriminator is used only during training. At inference, each private
+head predicts the CTR for its slot. [Editable diagram](fig/model.drawio)
+
 ## Quick start
 
 Use Python 3.12 from the repository root. The commands below generate small
@@ -56,13 +61,13 @@ and the active heads using observed click BCE, the recomputed adversarial term
 and L2. The positive adversarial coefficient and unit reversal give G a
 negative slot-loss gradient. D is fixed during this second step.
 
-| Setting                                        | Default               |
-| ---------------------------------------------- | --------------------- |
-| Predictor / discriminator Adam learning rate   | 0.001 / 0.002         |
-| Warm-up / linear ramp / remaining joint epochs | 1 / 2 / 2             |
-| Adversarial weights by epoch                   | 0, 0.1, 0.2, 0.2, 0.2 |
-| L2 coefficient                                 | 0.0001                |
-| Private head hidden widths                     | 64, 32                |
+| Setting | Default |
+|---|---|
+| Predictor / discriminator Adam learning rate | 0.001 / 0.002 |
+| Warm-up / linear ramp / remaining joint epochs | 1 / 2 / 2 |
+| Adversarial weights by epoch | 0, 0.1, 0.2, 0.2, 0.2 |
+| L2 coefficient | 0.0001 |
+| Private head hidden widths | 64, 32 |
 
 ## Input contract
 
@@ -72,15 +77,15 @@ later chronological validation and test splits. Keep each slot's most recent
 L events, ordered oldest to newest. Positions are zero-based, never wrapped.
 Padding ID 0 is reserved. Real item IDs are in `[1, vocab_size)`.
 
-| NPZ field         | Shape         | Contents                                                     |
-| ----------------- | ------------- | ------------------------------------------------------------ |
-| `candidate_id`    | [N]           | Integer target item ID                                       |
-| `x_stat`          | [N, stat_dim] | Floating-point historical count/rate features, e.g. item CTR and user-category click rates |
-| `text_embedding`  | [N, text_dim] | Floating-point target text vector supplied by the feature pipeline |
-| `history_ids`     | [N, K, L]     | Integer clicked items grouped by historical slot, padded on the right |
-| `raw_history_ids` | [N, K × L]    | The same retained events in global chronological order for the flat baseline |
-| `position`        | [N]           | Integer observed slot in [0, K)                              |
-| `label`           | [N]           | Floating-point click indicator, 0 or 1                       |
+| NPZ field | Shape | Contents |
+|---|---|---|
+| `candidate_id` | [N] | Integer target item ID |
+| `x_stat` | [N, stat_dim] | Floating-point historical count/rate features, e.g. item CTR and user-category click rates |
+| `text_embedding` | [N, text_dim] | Floating-point target text vector supplied by the feature pipeline |
+| `history_ids` | [N, K, L] | Integer clicked items grouped by historical slot, padded on the right |
+| `raw_history_ids` | [N, K × L] | The same retained events in global chronological order for the flat baseline |
+| `position` | [N] | Integer observed slot in [0, K) |
+| `label` | [N] | Floating-point click indicator, 0 or 1 |
 
 Use only policy-dependent historical statistics for `x_stat`. Keep current
 position, click outcome, target identity and text out of this field. The loader
@@ -152,17 +157,17 @@ python scripts/run_all.py --config configs/default.json \
   --test data/demo/test.npz --output runs/comparison
 ```
 
-| Variant              | Prediction                                                   |
-| -------------------- | ------------------------------------------------------------ |
-| `madp_transformer`   | Full MADP                                                    |
-| `transformer_multi`  | Same private heads and preference module, with the adversarial branch disabled |
-| `madp_din`           | MADP with pooled histories and DIN target attention          |
-| `sequence_flat`      | One output from chronological history                        |
-| `position_pool`      | One output from pooled slot histories                        |
-| `transformer_single` | One output from Transformer group summaries                  |
-| `din_single`         | One output from DIN group summaries                          |
-| `pal`                | Product of relevance and observed-slot examination probability |
-| `dpin`               | Context-aware pooling followed by cross-slot attention       |
+| Variant | Prediction |
+|---|---|
+| `madp_transformer` | Full MADP |
+| `transformer_multi` | Same private heads and preference module, with the adversarial branch disabled |
+| `madp_din` | MADP with pooled histories and DIN target attention |
+| `sequence_flat` | One output from chronological history |
+| `position_pool` | One output from pooled slot histories |
+| `transformer_single` | One output from Transformer group summaries |
+| `din_single` | One output from DIN group summaries |
+| `pal` | Product of relevance and observed-slot examination probability |
+| `dpin` | Context-aware pooling followed by cross-slot attention |
 
 The comparison runner uses identical splits and a common seed for these
 configurations. It exports `overall.csv`, `position_auc.csv`, `comparison.json`
