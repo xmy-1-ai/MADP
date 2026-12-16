@@ -1,8 +1,6 @@
-"""Observed-position supervision for single- and multi-output CTR models."""
 import tensorflow as tf
 
 from .layers import validate_positions
-from .models import ADVERSARIAL_VARIANTS
 
 
 def _observed(values, position, num_positions=None):
@@ -41,15 +39,7 @@ def observed_ctr(outputs, position, num_positions=None):
 
 
 def compute_losses(outputs, batch, config):
-    """Return scalar loss, ctr_loss, adversarial_loss.
-
-    Only the observed display position is supervised. The other P-1 outputs
-    are counterfactual predictions, not negative labels. For MADP, minimizing
-    positive position cross-entropy trains the classifier; GRL in the model
-    reverses its gradient into the shared representation. The representation
-    receives coefficient -adversarial_weight * grl_strength. PAL uses ordinary
-    binary cross-entropy on the stable logit of its probability product.
-    """
+    """Eq. (7) for all predictors. Algorithm 1 adds the auxiliary loss separately."""
     position = validate_positions(batch["position"], config.num_positions)
     logits = _observed(outputs["logits"], position, config.num_positions)
     labels = tf.cast(tf.convert_to_tensor(batch["label"]), logits.dtype)
@@ -59,13 +49,4 @@ def compute_losses(outputs, batch, config):
     tf.debugging.assert_greater_equal(labels, tf.cast(0, labels.dtype), message="labels must lie in [0,1]")
     tf.debugging.assert_less_equal(labels, tf.cast(1, labels.dtype), message="labels must lie in [0,1]")
     ctr_loss = tf.reduce_mean(tf.nn.sigmoid_cross_entropy_with_logits(labels=labels, logits=logits))
-    adversarial_loss = tf.zeros([], dtype=ctr_loss.dtype)
-    if config.variant in ADVERSARIAL_VARIANTS:
-        position_logits = tf.ensure_shape(outputs["position_logits"], [None, config.num_positions])
-        tf.debugging.assert_equal(tf.shape(position_logits)[0], tf.shape(position)[0], message="classifier batch size mismatch")
-        adversarial_loss = tf.reduce_mean(tf.nn.sparse_softmax_cross_entropy_with_logits(
-            labels=position, logits=position_logits,
-        ))
-    total = ctr_loss + tf.cast(config.adversarial_weight, ctr_loss.dtype) * adversarial_loss
-    return {"loss": total, "ctr_loss": ctr_loss, "adversarial_loss": adversarial_loss}
-
+    return {"loss": ctr_loss, "ctr_loss": ctr_loss}
