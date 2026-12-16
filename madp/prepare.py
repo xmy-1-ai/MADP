@@ -1,10 +1,9 @@
-"""Convert chronological, pre-request JSONL histories into the common NPZ schema."""
 import argparse
 import json
 from pathlib import Path
 import numpy as np
 from .config import Config
-from .data import save_npz, validate_arrays
+from .data import FIELDS, save_npz, validate_arrays
 
 
 def _integer(value, name, minimum, maximum):
@@ -20,18 +19,20 @@ def convert_records(records, config):
     occurring before the request. That temporal contract cannot be inferred
     from item IDs; construct chronological, leakage-free splits upstream.
     """
-    output = {name: [] for name in ("candidate_id", "context", "history_ids", "raw_history_ids", "position", "label")}
+    output = {name: [] for name in FIELDS}
     for row_number, record in enumerate(records, 1):
         try:
             if not isinstance(record, dict):
                 raise ValueError("record must be an object")
             candidate_id = _integer(record["candidate_id"], "candidate_id", 1, config.vocab_size - 1)
             position = _integer(record["position"], "position", 0, config.num_positions - 1)
-            context = record["context"]
-            if not isinstance(context, list) or len(context) != config.context_dim:
-                raise ValueError(f"context must be a list of {config.context_dim} numeric values")
-            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in context):
-                raise ValueError("context entries must be numeric")
+            for name, width in (("x_stat", config.stat_dim), ("text_embedding", config.text_dim)):
+                vector = record[name]
+                if not isinstance(vector, list) or len(vector) != width:
+                    raise ValueError(f"{name} must have {width} elements")
+                if any(type(x) not in (int, float) for x in vector):
+                    raise ValueError(f"{name} entries must be numeric")
+                output[name].append(vector)
             label = record["label"]
             if isinstance(label, bool) or not isinstance(label, (int, float)) or label not in (0, 1):
                 raise ValueError("label must be 0 or 1")
@@ -56,7 +57,6 @@ def convert_records(records, config):
             raw[:len(retained)] = [event[1] for event in retained]
             output["candidate_id"].append(candidate_id)
             output["position"].append(position)
-            output["context"].append(context)
             output["label"].append(label)
             output["history_ids"].append(grouped)
             output["raw_history_ids"].append(raw)
@@ -64,7 +64,7 @@ def convert_records(records, config):
             raise ValueError(f"Invalid record {row_number}: {exc}") from exc
     if not output["label"]:
         raise ValueError("JSONL input contains no records")
-    arrays = {key: np.asarray(value, dtype=np.float32 if key in ("context", "label") else np.int32)
+    arrays = {key: np.asarray(value, dtype=np.float32 if key in ("x_stat", "text_embedding", "label") else np.int32)
               for key, value in output.items()}
     return validate_arrays(arrays, config)
 
