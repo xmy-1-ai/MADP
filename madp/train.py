@@ -1,4 +1,3 @@
-"""Train one variant, selecting its checkpoint only by validation log loss."""
 import argparse
 from dataclasses import replace
 import hashlib
@@ -59,6 +58,10 @@ def train(config, train_path, valid_path, output):
     # Build every variable before the first optimizer/checkpoint operation.
     model(next(iter_batches(train_data, config.batch_size)), training=False)
     optimizer = tf.keras.optimizers.Adam(learning_rate=config.learning_rate)
+    trainer = None
+    if config.uses_private_heads:
+        from .adversarial import AlternatingTrainer
+        trainer = AlternatingTrainer(model, optimizer)
     output.mkdir(parents=True, exist_ok=True)
     config.save(output / "config.json")
     provenance = {
@@ -75,19 +78,22 @@ def train(config, train_path, valid_path, output):
     for epoch in range(config.epochs):
         totals, seen = {}, 0
         for batch in iter_batches(train_data, config.batch_size, shuffle=True, seed=config.seed + epoch):
-            with tf.GradientTape() as tape:
-                outputs = model(batch, training=True)
-                losses = compute_losses(outputs, batch, config)
-                loss = losses["loss"]
-                tf.debugging.assert_all_finite(loss, "Training loss is not finite")
-            gradients = tape.gradient(loss, model.trainable_variables)
-            pairs = [(gradient, variable) for gradient, variable in zip(gradients, model.trainable_variables) if gradient is not None]
-            if not pairs:
-                raise RuntimeError("No trainable gradients were produced")
-            for gradient, _ in pairs:
-                values = gradient.values if isinstance(gradient, tf.IndexedSlices) else gradient
-                tf.debugging.assert_all_finite(values, "Training gradient is not finite")
-            optimizer.apply_gradients(pairs)
+            if trainer is not None:
+                losses = trainer.step(batch, epoch + 1)
+            else:
+                with tf.GradientTape() as tape:
+                    outputs = model(batch, training=True)
+                    losses = compute_losses(outputs, batch, config)
+                    loss = losses["loss"]
+                    tf.debugging.assert_all_finite(loss, "Training loss is not finite")
+                gradients = tape.gradient(loss, model.trainable_variables)
+                pairs = [(gradient, variable) for gradient, variable in zip(gradients, model.trainable_variables) if gradient is not None]
+                if not pairs:
+                    raise RuntimeError("No trainable gradients were produced")
+                for gradient, _ in pairs:
+                    values = gradient.values if isinstance(gradient, tf.IndexedSlices) else gradient
+                    tf.debugging.assert_all_finite(values, "Training gradient is not finite")
+                optimizer.apply_gradients(pairs)
             size = len(batch["label"])
             seen += size
             for name, value in losses.items():
