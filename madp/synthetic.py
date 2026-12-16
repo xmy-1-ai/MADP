@@ -1,4 +1,3 @@
-"""Generate independently sampled toy splits for pipeline checks, not paper results."""
 import argparse
 import json
 from pathlib import Path
@@ -17,7 +16,7 @@ def generate_arrays(config, size, seed):
     records = []
     for position in positions:
         candidate = int(rng.integers(1, config.vocab_size))
-        context = rng.normal(size=config.context_dim)
+        stats = rng.normal(size=config.stat_dim)
         history = []
         for group in range(config.num_positions):
             length = int(rng.integers(0, config.history_length + 1))
@@ -26,10 +25,11 @@ def generate_arrays(config, size, seed):
         # A sampled global chronology, not a concatenation of position groups.
         rng.shuffle(history)
         affinity = np.mean([event["item_id"] % 8 == candidate % 8 for event in history]) if history else 0.0
-        relevance = 1 / (1 + np.exp(-(0.6 * context[0] + 2 * affinity - 0.2)))
+        relevance = 1 / (1 + np.exp(-(0.6 * stats[0] + 2 * affinity - 0.2)))
         examination = np.exp(-1.4 * int(position) / (config.num_positions - 1))
         label = int(rng.random() < relevance * examination)
-        records.append({"candidate_id": candidate, "context": context.tolist(), "position": int(position),
+        records.append({"candidate_id": candidate, "x_stat": stats.tolist(),
+                        "text_embedding": rng.normal(size=config.text_dim).tolist(), "position": int(position),
                         "label": label, "history": history})
     return convert_records(records, config)
 
