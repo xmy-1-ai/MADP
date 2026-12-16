@@ -1,38 +1,24 @@
-"""Nine explicitly separated architectures for the MADP paper experiments.
-
-All multi-position variants use one shared scalar CTR MLP, evaluated at each
-position. Their full predictions never read the current exposure position.
-Only PAL uses that position in its forward pass, for examination probability.
-"""
 import tensorflow as tf
 
 from .config import Config
+from .paper import PaperMADP
 from .layers import (
-    ContextAttention, GradientReversal, GroupTransformer, MLP, TargetAttention,
+    ContextAttention, GroupTransformer, MLP, TargetAttention,
     TransformerBlock, masked_mean, validate_positions,
 )
 
 
-MULTI_VARIANTS = frozenset({"transformer_multi", "madp_transformer", "madp_din", "dpin"})
-ADVERSARIAL_VARIANTS = frozenset({"madp_transformer", "madp_din"})
-TRANSFORMER_VARIANTS = frozenset({"transformer_single", "transformer_multi", "madp_transformer", "pal"})
+TRANSFORMER_VARIANTS = frozenset({"transformer_single", "pal"})
 
 
-class CTRModel(tf.keras.Model):
+class BaselineModel(tf.keras.Model):
     """A model selected by ``Config.variant`` with an explicit input contract.
 
-    Inputs: candidate_id [B], context [B,C], history_ids [B,P,L],
+    Inputs: candidate_id [B], x_stat [B,S], text_embedding [B,T], history_ids [B,P,L],
     raw_history_ids [B,P*L], and (PAL only) zero-based position [B]. Padding
     item id is 0. Histories are left-aligned, oldest to newest. An optional
     label field is ignored. Each variant reads only the histories it needs.
 
-    MADP adversarial representation is ``shared_tower([candidate, context,
-    mean(nonempty group interests)])``. It participates in every CTR head and
-    feeds GRL -> position classifier. The classifier target is the observed
-    current display position. Neither display-position embeddings nor that
-    observed position enter the reversed-gradient representation. Thus the
-    adversarial gradient reaches the history encoder and item/context tower,
-    while explicit position embeddings remain available to the CTR heads.
     """
 
     def __init__(self, config: Config, **kwargs):
@@ -47,23 +33,15 @@ class CTRModel(tf.keras.Model):
         if self.variant in TRANSFORMER_VARIANTS:
             self.group_encoder = GroupTransformer(config, name="group_transformer")
             self.interest_dim = config.model_dim
-        elif self.variant in {"din_single", "madp_din"}:
+        elif self.variant == "din_single":
             self.group_encoder = TargetAttention(config.mlp_dims, config.dropout, name="din_attention")
         elif self.variant == "dpin":
             self.group_encoder = ContextAttention(config.mlp_dims, config.dropout, name="context_attention")
 
         self.click_predictor = MLP(config.mlp_dims, config.dropout, output_dim=1, name="ctr_mlp")
-        if self.variant in MULTI_VARIANTS or self.variant == "pal":
+        if self.variant in {"dpin", "pal"}:
             self.position_embedding = tf.keras.layers.Embedding(
                 config.num_positions, config.embedding_dim, name="display_position",
-            )
-        if self.variant in {"transformer_multi", "madp_transformer", "madp_din"}:
-            self.shared_tower = MLP((config.model_dim,), config.dropout, name="shared_representation")
-        if self.variant in ADVERSARIAL_VARIANTS:
-            self.gradient_reversal = GradientReversal(config.grl_strength, name="gradient_reversal")
-            self.position_classifier = MLP(
-                config.mlp_dims, config.dropout, output_dim=config.num_positions,
-                name="position_classifier",
             )
         if self.variant == "pal":
             self.examination_predictor = MLP(
@@ -80,8 +58,8 @@ class CTRModel(tf.keras.Model):
             self.base_tower = MLP((config.model_dim,), config.dropout, name="base_item_context")
 
     def _context(self, batch):
-        context = tf.convert_to_tensor(batch["context"], dtype=tf.float32)
-        context = tf.ensure_shape(context, [None, self.config.context_dim])
+        context = tf.convert_to_tensor(batch["x_stat"], dtype=tf.float32)
+        context = tf.ensure_shape(context, [None, self.config.stat_dim])
         tf.debugging.assert_all_finite(context, "context must be finite")
         return context
 
@@ -121,7 +99,7 @@ class CTRModel(tf.keras.Model):
         history, valid = self._group_history(batch)
         if self.variant in TRANSFORMER_VARIANTS:
             return self.group_encoder(history, valid_mask=valid, training=training)
-        if self.variant in {"din_single", "madp_din"}:
+        if self.variant == "din_single":
             candidate, _ = self._candidate_and_context(batch)
             return self.group_encoder(candidate, history, valid_mask=valid, training=training)
         if self.variant == "dpin":
@@ -146,7 +124,7 @@ class CTRModel(tf.keras.Model):
         interests = self.encode_group_interests(batch, training=training)
         context = self._context(batch)
         batch_size = tf.shape(context)[0]
-        context = tf.broadcast_to(context[:, None, :], [batch_size, self.config.num_positions, self.config.context_dim])
+        context = tf.broadcast_to(context[:, None, :], [batch_size, self.config.num_positions, self.config.stat_dim])
         positions = self._all_position_embeddings(batch_size)
         x = self.position_interest_projection(tf.concat([interests, context, positions], axis=-1), training=training)
         for block in self.position_blocks:
@@ -155,7 +133,7 @@ class CTRModel(tf.keras.Model):
 
     def call(self, batch, training=False):
         candidate, context = self._candidate_and_context(batch)
-        base = tf.concat([candidate, context], axis=-1)
+        base = tf.concat([candidate, context, batch["text_embedding"]], axis=-1)
         batch_size = tf.shape(candidate)[0]
 
         if self.variant == "sequence_flat":
@@ -194,21 +172,18 @@ class CTRModel(tf.keras.Model):
             return {"logits": logits, "ctr": relevance * examination,
                     "relevance": relevance, "examination": examination}
 
-        group_valid = tf.reduce_any(tf.not_equal(batch["history_ids"], 0), axis=-1)
-        pooled = masked_mean(interests, group_valid, axis=1)
-        shared = self.shared_tower(tf.concat([base, pooled], axis=-1), training=training)
-        tiled_shared = tf.broadcast_to(shared[:, None, :], [batch_size, self.config.num_positions, self.config.model_dim])
-        head_features = tf.concat([tiled_shared, interests, self._all_position_embeddings(batch_size)], axis=-1)
-        logits = tf.squeeze(self.click_predictor(head_features, training=training), axis=-1)
-        outputs = {"logits": logits, "ctr": tf.math.sigmoid(logits)}
-        if self.variant in ADVERSARIAL_VARIANTS:
-            outputs["position_logits"] = self.position_classifier(self.gradient_reversal(shared), training=training)
-        return outputs
+        raise ValueError(f"Unsupported baseline {self.variant}")
 
 
-def build_model(config: Config) -> CTRModel:
+def build_model(config: Config) -> tf.keras.Model:
     """Construct a lazily built model; call once before loading its weights."""
     if not isinstance(config, Config):
         raise TypeError("config must be a madp.config.Config")
-    return CTRModel(config)
+    if config.uses_private_heads:
+        return PaperMADP(config)
+    return BaselineModel(config)
+
+
+# Retain the original construction entry point.
+CTRModel = build_model
 
