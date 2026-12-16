@@ -1,8 +1,7 @@
 {
   "variant": "pal",
   "vocab_size": 1001,
-  "context_dim": 8,
-  "num_positions": 20,
+  "num_positions": 10,
   "history_length": 20,
   "embedding_dim": 16,
   "model_dim": 32,
@@ -14,10 +13,17 @@
     32
   ],
   "dropout": 0.1,
-  "adversarial_weight": 0.1,
+  "adversarial_weight": 0.2,
   "grl_strength": 1.0,
   "learning_rate": 0.001,
   "batch_size": 64,
   "epochs": 5,
-  "seed": 42
+  "seed": 42,
+  "stat_dim": 8,
+  "text_dim": 16,
+  "discriminator_steps": 2,
+  "discriminator_lr": 0.002,
+  "warmup_epochs": 1,
+  "ramp_epochs": 2,
+  "l2": 0.0001
 }
