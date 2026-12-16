@@ -1,4 +1,3 @@
-"""Dependency-light CTR metrics with explicit undefined-AUC handling."""
 import csv
 import json
 from pathlib import Path
@@ -37,10 +36,14 @@ def binary_auc(labels, probabilities):
 def binary_metrics(labels, probabilities):
     labels, probabilities = _validated(labels, probabilities)
     if len(labels) == 0:
-        return {"count": 0, "clicks": 0, "ctr": None, "predicted_ctr": None, "auc": None, "logloss": None}
+        return {"count": 0, "clicks": 0, "ctr": None, "predicted_ctr": None, "auc": None, "logloss": None, "ece": None, "pcoc": None}
+    # Equal-width ECE with p=1 included in the last bin.
+    bins = np.minimum((probabilities * 15).astype(int), 14)
+    ece = np.abs(np.bincount(bins, weights=probabilities - labels)).sum() / len(labels)
     clipped = np.clip(probabilities, 1e-7, 1 - 1e-7)
     return {
         "count": len(labels), "clicks": int(labels.sum()), "ctr": float(labels.mean()),
+        "ece": float(ece), "pcoc": float(probabilities.sum() / labels.sum()) if labels.sum() else None,
         "predicted_ctr": float(probabilities.mean()), "auc": binary_auc(labels, probabilities),
         "logloss": float(-np.mean(labels * np.log(clipped) + (1 - labels) * np.log1p(-clipped))),
     }
@@ -79,7 +82,7 @@ def write_report(report, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     (output / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    columns = ["position", "count", "clicks", "ctr", "predicted_ctr", "auc", "logloss"]
+    columns = ["position", "count", "clicks", "ctr", "predicted_ctr", "auc", "logloss", "ece", "pcoc"]
     with (output / "positions.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
@@ -89,9 +92,9 @@ def write_report(report, output):
     if report.get("data", {}).get("synthetic"):
         lines.extend(["**SYNTHETIC SMOKE DATA — these values are not paper results.**", ""])
     lines.extend(["Position indices are zero-based. NA means an empty subset or undefined single-class AUC.", "",
-             f"Overall: count={overall['count']}, AUC={format_metric(overall['auc'])}, logloss={format_metric(overall['logloss'])}, CTR={format_metric(overall['ctr'])}.", "",
+             f"Overall: count={overall['count']}, AUC={format_metric(overall['auc'])}, logloss={format_metric(overall['logloss'])}, CTR={format_metric(overall['ctr'])}, ECE={format_metric(overall['ece'])}, PCOC={format_metric(overall['pcoc'])}.", "",
              f"Sample-weighted position AUC: {format_metric(report['sample_weighted_position_auc'])}; sample coverage: {format_metric(report['position_auc_sample_coverage'])}.", "",
-             "| Position | Count | Clicks | CTR | Predicted CTR | AUC | Logloss |", "|---:|---:|---:|---:|---:|---:|---:|"])
+             "| Position | Count | Clicks | CTR | Predicted CTR | AUC | Logloss | ECE | PCOC |", "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
     for row in report["positions"]:
         lines.append("| " + " | ".join(format_metric(row[key]) for key in columns) + " |")
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
